@@ -1,17 +1,23 @@
 /**
- * Open-Source Anonymous School Counselor Bot (Cloudflare Worker) - v2.2
+ * Open-Source Anonymous School Counselor Bot (Cloudflare Worker) - v2.3
  * Admin & Code: English | Student Interface: Persian (Farsi)
  *
  * Features:
- *  - AES-GCM Encrypted Routing + Exact Message-ID Threading (#1)
- *  - Automatic Voice-Note Privacy Reminder (#3)
+ *  - AES-GCM Encrypted Routing (cached key, optional ROUTE_SECRET) + Exact Message-ID Threading (#1)
+ *  - 48-bit (12-char) Collision-Resistant Thread Aliases (backward-compatible with 6-char KV blocks)
+ *  - Multi-Part Message & Caption Splitting + Non-Duplicate Media Caption Edits
+ *  - Automatic Voice-Note & Video-Note Privacy Reminders (#3)
  *  - Clean 👍 Reaction Delivery Confirmations (#4)
- *  - X-Telegram-Bot-Api-Secret-Token Webhook Protection (#5)
+ *  - Constant-Time X-Telegram-Bot-Api-Secret-Token Webhook Protection (#5)
  *  - Overflow-Safe Routing Tags & True Delivery Verification
  *  - Two-Way Live Message Editing & Anti-Self-Doxxing Guard
- *  - Privacy-Preserving Admin Shadowban (/block, /unblock, /blocklist via KV)
+ *  - Private-Chat Enforcement & Non-Leaking Admin Commands
+ *  - Privacy-Preserving Admin Shadowban (/block, /unblock, /blocklist via optional KV)
  * License: MIT
  */
+
+export const ALIAS_BYTES = 6; // 12 hex chars (48 bits)
+export const LEGACY_ALIAS_LENGTH = 6; // 6 hex chars (24 bits) from <= v2.2
 
 export default {
   async fetch(request, env) {
@@ -20,6 +26,7 @@ export default {
     const ADMIN_ID = String(env.ADMIN_ID || "").trim();
     const REPO_URL = env.REPO_URL || "https://github.com/NotPouria/telegram-secretline-bot";
     const BLOCKLIST = env.BLOCKLIST; // Optional Cloudflare KV Namespace binding
+    const SECRET = env.ROUTE_SECRET || BOT_TOKEN; // Optional dedicated routing/alias secret
 
     if (!BOT_TOKEN || !ADMIN_ID) {
       return new Response(
@@ -33,19 +40,14 @@ export default {
     // 1. One-click Webhook Registration
     if (url.pathname === "/register") {
       const webhookUrl = `${url.origin}/webhook`;
-      const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/setWebhook`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          url: webhookUrl,
-          secret_token: webhookSecret,
-          allowed_updates: ["message", "edited_message", "callback_query"],
-        }),
+      const data = await tgApi(BOT_TOKEN, "setWebhook", {
+        url: webhookUrl,
+        secret_token: webhookSecret,
+        allowed_updates: ["message", "edited_message", "callback_query"],
       });
-      const data = await res.json();
       return new Response(
         data.ok
-          ? `✅ Secured Webhook (v2.2) registered: ${webhookUrl}`
+          ? `✅ Secured Webhook (v2.3) registered: ${webhookUrl}`
           : `❌ Failed: ${JSON.stringify(data)}`,
         { headers: { "content-type": "text/plain; charset=utf-8" } }
       );
@@ -54,40 +56,105 @@ export default {
     // 2. Verified Telegram Webhook Endpoint
     if (url.pathname === "/webhook" && request.method === "POST") {
       const incomingSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
-      if (incomingSecret !== webhookSecret) {
+      if (!safeEqual(incomingSecret, webhookSecret)) {
         return new Response("Unauthorized", { status: 403 });
       }
+
+      const ctx = {
+        token: BOT_TOKEN,
+        adminId: ADMIN_ID,
+        repoUrl: REPO_URL,
+        blocklistKv: BLOCKLIST,
+        secret: SECRET,
+      };
 
       try {
         const update = await request.json();
         if (update.message) {
-          await handleMessage(update.message, BOT_TOKEN, ADMIN_ID, REPO_URL, BLOCKLIST, false);
+          await handleMessage(update.message, ctx, false);
         } else if (update.edited_message) {
-          await handleMessage(update.edited_message, BOT_TOKEN, ADMIN_ID, REPO_URL, BLOCKLIST, true);
+          await handleMessage(update.edited_message, ctx, true);
         } else if (update.callback_query) {
           await handleCallback(update.callback_query, BOT_TOKEN, REPO_URL);
         }
       } catch (err) {
-        console.error("Webhook error:", err);
+        console.error("Webhook error:", err instanceof Error ? err.message : String(err));
       }
       return new Response("OK", { status: 200 });
     }
 
     return new Response(
-      `🤖 Open-Source Anonymous School Counselor Bot (v2.2) is running.\nSource Code: ${REPO_URL}`,
+      `🤖 Open-Source Anonymous School Counselor Bot (v2.3) is running.\nSource Code: ${REPO_URL}`,
       { headers: { "content-type": "text/plain; charset=utf-8" } }
     );
   },
 };
 
-function escapeHtml(str) {
+export function safeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+export function replyTo(id) {
+  return id ? { reply_parameters: { message_id: id, allow_sending_without_reply: true } } : {};
+}
+
+export function escapeHtml(str) {
   return String(str)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
 }
 
-async function getWebhookSecret(secret) {
+export function splitText(text, maxLen = 3800) {
+  const str = String(text ?? "");
+  if (str.length <= maxLen) return [str];
+
+  const chunks = [];
+  let start = 0;
+  const minBreakOffset = Math.floor(maxLen * 0.5);
+
+  while (start < str.length) {
+    if (str.length - start <= maxLen) {
+      chunks.push(str.slice(start));
+      break;
+    }
+
+    let end = start + maxLen;
+    if (end - start > 1) {
+      const code = str.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        end -= 1;
+      }
+    }
+
+    const window = str.slice(start, end);
+    const lastNewline = window.lastIndexOf("\n");
+    const lastSpace = window.lastIndexOf(" ");
+
+    let splitAt = end;
+    let skipChars = 0;
+    if (lastNewline > 0 && lastNewline >= minBreakOffset) {
+      splitAt = start + lastNewline;
+      skipChars = 1;
+    } else if (lastSpace > 0 && lastSpace >= minBreakOffset) {
+      splitAt = start + lastSpace;
+      skipChars = 1;
+    }
+
+    chunks.push(str.slice(start, splitAt));
+    start = splitAt + skipChars;
+  }
+
+  return chunks;
+}
+
+export async function getWebhookSecret(secret) {
   const enc = new TextEncoder();
   const hashBuffer = await crypto.subtle.digest("SHA-256", enc.encode(`webhook:${secret}`));
   return Array.from(new Uint8Array(hashBuffer))
@@ -96,23 +163,34 @@ async function getWebhookSecret(secret) {
     .join("");
 }
 
-async function getCryptoKey(secret) {
-  const enc = new TextEncoder();
-  const keyMaterial = await crypto.subtle.digest("SHA-256", enc.encode(secret));
-  return crypto.subtle.importKey("raw", keyMaterial, { name: "AES-GCM" }, false, [
-    "encrypt",
-    "decrypt",
-  ]);
+const keyCache = new Map();
+
+export async function getCryptoKey(secret) {
+  if (!keyCache.has(secret)) {
+    const promise = (async () => {
+      const enc = new TextEncoder();
+      const keyMaterial = await crypto.subtle.digest("SHA-256", enc.encode(secret));
+      return crypto.subtle.importKey("raw", keyMaterial, { name: "AES-GCM" }, false, [
+        "encrypt",
+        "decrypt",
+      ]);
+    })().catch((err) => {
+      keyCache.delete(secret);
+      throw err;
+    });
+    keyCache.set(secret, promise);
+  }
+  return keyCache.get(secret);
 }
 
-async function getAnonAlias(chatId, secret) {
+export async function getAnonAlias(chatId, secret, bytes = ALIAS_BYTES) {
   const enc = new TextEncoder();
   const hashBuffer = await crypto.subtle.digest("SHA-256", enc.encode(`${chatId}:${secret}`));
   const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.slice(0, 3).map((b) => b.toString(16).padStart(2, "0")).join("");
+  return hashArray.slice(0, bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function encryptRoute(chatId, msgId, secret) {
+export async function encryptRoute(chatId, msgId, secret) {
   const key = await getCryptoKey(secret);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encoded = new TextEncoder().encode(`${chatId}:${msgId}`);
@@ -125,7 +203,15 @@ async function encryptRoute(chatId, msgId, secret) {
   return Array.from(combined).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function decryptRoute(hexToken, secret) {
+export async function decryptRoute(hexToken, secret) {
+  if (
+    typeof hexToken !== "string" ||
+    hexToken.length < 2 * (12 + 16 + 3) ||
+    hexToken.length % 2 !== 0 ||
+    !/^[0-9a-fA-F]+$/.test(hexToken)
+  ) {
+    throw new Error("Invalid routing token");
+  }
   const key = await getCryptoKey(secret);
   const bytes = new Uint8Array(hexToken.match(/.{1,2}/g).map((b) => parseInt(b, 16)));
   const iv = bytes.slice(0, 12);
@@ -136,31 +222,63 @@ async function decryptRoute(hexToken, secret) {
   return { chatId, msgId: msgId ? Number(msgId) : undefined };
 }
 
-// Extract the 6-character thread alias from either a command argument or a replied-to message
-function extractTargetAlias(msg, cmdText) {
-  const argMatch = cmdText.match(/^\/(?:un)?block\s+#?([0-9a-fA-F]{6})\b/i);
+export async function isAliasBlocked(blocklistKv, alias) {
+  if (!blocklistKv || !alias) return false;
+  if (await blocklistKv.get(`block:${alias}`)) return true;
+  if (alias.length > LEGACY_ALIAS_LENGTH) {
+    if (await blocklistKv.get(`block:${alias.slice(0, LEGACY_ALIAS_LENGTH)}`)) return true;
+  }
+  return false;
+}
+
+// Extract the thread alias from command arg, authoritative trailing routing tag, or header fallback
+export async function extractTargetAlias(msg, cmdText, secret) {
+  const argMatch = cmdText.match(/^\/(?:un)?block\s+#?([0-9a-fA-F]{6,16})\b/i);
   if (argMatch) return argMatch[1].toLowerCase();
 
   if (msg.reply_to_message) {
     const original = msg.reply_to_message.text || msg.reply_to_message.caption || "";
-    const threadMatch = original.match(/Thread:\s*#([0-9a-fA-F]{6})/i);
+    const rtMatch = original.match(/\[#RT_([0-9a-fA-F]+)\]\s*$/);
+    if (rtMatch) {
+      try {
+        const { chatId } = await decryptRoute(rtMatch[1], secret);
+        if (chatId) return await getAnonAlias(chatId, secret);
+      } catch {
+        // Fall back to header match if routing tag cannot be decrypted
+      }
+    }
+    const threadMatch = original.match(/^[^\n]*\(Thread:\s*#([0-9a-fA-F]{6,16})\)/i);
     if (threadMatch) return threadMatch[1].toLowerCase();
   }
   return null;
 }
 
 async function tgApi(token, method, payload) {
-  const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  return res.json();
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      console.error(method, data.error_code, data.description);
+    }
+    return data;
+  } catch (err) {
+    const description = err instanceof Error ? err.message : String(err);
+    console.error(method, "network_error", description);
+    return { ok: false, description };
+  }
 }
 
 async function handleCallback(cb, token, repoUrl) {
+  await tgApi(token, "answerCallbackQuery", { callback_query_id: cb.id });
+  if (cb.message?.chat?.type !== "private") return;
+  const chatId = cb.message?.chat?.id;
+  if (!chatId) return;
+
   if (cb.data === "explain_privacy") {
-    await tgApi(token, "answerCallbackQuery", { callback_query_id: cb.id });
     const privacyText =
       "🛡️ <b>چطور هویتت کاملاً مخفی می‌مونه؟</b>\n\n" +
       "۱. این ربات طوری برنامه‌نویسی شده که اصلاً به نام، نام خانوادگی، یوزرنیم یا عکس پروفایل تو دسترسی نداره و اون‌ها رو نمی‌خونه.\n\n" +
@@ -169,7 +287,7 @@ async function handleCallback(cb, token, repoUrl) {
       "۴. برای اینکه خیالت راحت باشه، کل کدهای این ربات به صورت <b>متن‌باز (Open-Source)</b> در گیت‌هاب منتشر شده و هر کسی می‌تونه کدهاش رو بررسی کنه.";
 
     await tgApi(token, "sendMessage", {
-      chat_id: cb.message.chat.id,
+      chat_id: chatId,
       text: privacyText,
       parse_mode: "HTML",
       reply_markup: {
@@ -179,7 +297,17 @@ async function handleCallback(cb, token, repoUrl) {
   }
 }
 
-async function handleMessage(msg, token, adminId, repoUrl, blocklistKv, isEdit = false) {
+async function handleMessage(msg, ctx, isEdit = false) {
+  const { token, adminId, repoUrl, blocklistKv, secret } = ctx;
+
+  // Enforce private-chat-only operation (prevent group-chat flood/abuse)
+  if (msg.chat?.type !== "private") {
+    if ((msg.chat?.type === "group" || msg.chat?.type === "supergroup") && msg.chat.id) {
+      await tgApi(token, "leaveChat", { chat_id: msg.chat.id });
+    }
+    return;
+  }
+
   const senderId = String(msg.chat.id);
   const text = (msg.text || "").trim();
 
@@ -187,11 +315,12 @@ async function handleMessage(msg, token, adminId, repoUrl, blocklistKv, isEdit =
   if (!isEdit && (text.startsWith("/start") || text.startsWith("/source"))) {
     const isAdmin = senderId === adminId;
     const welcomeText = isAdmin
-      ? "👋 <b>Counselor Admin Mode Active (v2.2)!</b>\n\n" +
+      ? "👋 <b>Counselor Admin Mode Active (v2.3)!</b>\n\n" +
         "• <b>Reply:</b> Swipe to reply on any student message.\n" +
-        "• <b>Block / Mute:</b> Reply with <code>/block</code> or send <code>/block #a4f9c2</code>.\n" +
-        "• <b>Unblock:</b> Reply with <code>/unblock</code> or send <code>/unblock #a4f9c2</code>.\n" +
-        "• <b>View Blocked:</b> Send <code>/blocklist</code>."
+        "• <b>Block / Mute:</b> Reply with <code>/block</code> or send <code>/block #a4f9c281e3b0</code>.\n" +
+        "• <b>Unblock:</b> Reply with <code>/unblock</code> or send <code>/unblock #a4f9c281e3b0</code>.\n" +
+        "• <b>View Blocked:</b> Send <code>/blocklist</code>.\n" +
+        "• Messages starting with <code>/</code> are never forwarded to students."
       : "سلام! 👋 به <b>صندوق پیام ناشناس مشاور</b> خوش اومدی. 🌱\n\n" +
         "برخلاف صندوق‌های قدیمی توی راهروی مدرسه که زیر دوربینن و هیچ راهی هم برای جواب دادن ندارن، اینجا یه فضای کاملاً امن و دوطرفه‌ست!\n\n" +
         "هر دغدغه، سوال، درد دل یا پیشنهادی داری، می‌تونی همین‌جا به صورت <b>متن، عکس یا حتی ویس</b> بفرستی:\n" +
@@ -217,61 +346,77 @@ async function handleMessage(msg, token, adminId, repoUrl, blocklistKv, isEdit =
 
   // CASE A: Admin Actions & Replies
   if (senderId === adminId) {
-    // 1. Handle Admin Moderation Commands (/block, /unblock, /blocklist)
-    if (!isEdit && /^\/(block|unblock|blocklist)\b/i.test(text)) {
-      if (!blocklistKv) {
-        await tgApi(token, "sendMessage", {
-          chat_id: adminId,
-          text: "⚠️ <b>KV Binding Missing:</b>\nTo use blocking commands, open your Cloudflare Worker -> <b>Settings</b> -> <b>Bindings</b> -> Add a KV Namespace with the variable name <code>BLOCKLIST</code>.",
-          parse_mode: "HTML",
-        });
+    // 1. Admin commands (/block, /unblock, /blocklist, or any "/" command) must NEVER reach students
+    if (text.startsWith("/")) {
+      if (!isEdit && /^\/(block|unblock|blocklist)\b/i.test(text)) {
+        if (!blocklistKv) {
+          await tgApi(token, "sendMessage", {
+            chat_id: adminId,
+            text: "⚠️ <b>KV Binding Missing:</b>\nTo use blocking commands, open your Cloudflare Worker -> <b>Settings</b> -> <b>Bindings</b> -> Add a KV Namespace with the variable name <code>BLOCKLIST</code>.",
+            parse_mode: "HTML",
+          });
+          return;
+        }
+
+        if (/^\/blocklist\b/i.test(text)) {
+          const list = await blocklistKv.list({ prefix: "block:" });
+          const aliases = list.keys.map((k) => `• <code>#${k.name.replace("block:", "")}</code>`);
+          const listText =
+            aliases.length > 0
+              ? `🚫 <b>Blocked Thread Aliases (${aliases.length}):</b>\n\n${aliases.join("\n")}\n\n<i>Send /unblock #alias to unmute.</i>`
+              : "✅ <b>No threads are currently blocked.</b>";
+          await tgApi(token, "sendMessage", {
+            chat_id: adminId,
+            text: listText,
+            parse_mode: "HTML",
+          });
+          return;
+        }
+
+        const isUnblock = /^\/unblock\b/i.test(text);
+        const targetAlias = await extractTargetAlias(msg, text, secret);
+
+        if (!targetAlias) {
+          await tgApi(token, "sendMessage", {
+            chat_id: adminId,
+            text: `⚠️ Please <b>swipe to reply</b> on a student's message with <code>/${isUnblock ? "unblock" : "block"}</code>, or specify the thread alias (e.g., <code>/${isUnblock ? "unblock" : "block"} #a4f9c281e3b0</code>).`,
+            parse_mode: "HTML",
+          });
+          return;
+        }
+
+        if (isUnblock) {
+          await blocklistKv.delete(`block:${targetAlias}`);
+          if (targetAlias.length > LEGACY_ALIAS_LENGTH) {
+            await blocklistKv.delete(`block:${targetAlias.slice(0, LEGACY_ALIAS_LENGTH)}`);
+          }
+          await tgApi(token, "sendMessage", {
+            chat_id: adminId,
+            text: `✅ Thread <code>#${targetAlias}</code> has been <b>unblocked</b> and can message you again.`,
+            parse_mode: "HTML",
+            ...replyTo(msg.message_id),
+          });
+        } else {
+          await blocklistKv.put(`block:${targetAlias}`, "true");
+          await tgApi(token, "sendMessage", {
+            chat_id: adminId,
+            text: `🚫 Thread <code>#${targetAlias}</code> is now <b>shadowbanned</b>.\nFuture messages from this sender will be silently ignored without alerting them. Send <code>/unblock #${targetAlias}</code> anytime to undo.`,
+            parse_mode: "HTML",
+            ...replyTo(msg.message_id),
+          });
+        }
         return;
       }
 
-      if (/^\/blocklist\b/i.test(text)) {
-        const list = await blocklistKv.list({ prefix: "block:" });
-        const aliases = list.keys.map((k) => `• <code>#${k.name.replace("block:", "")}</code>`);
-        const listText =
-          aliases.length > 0
-            ? `🚫 <b>Blocked Thread Aliases (${aliases.length}):</b>\n\n${aliases.join("\n")}\n\n<i>Send /unblock #alias to unmute.</i>`
-            : "✅ <b>No threads are currently blocked.</b>";
-        await tgApi(token, "sendMessage", {
-          chat_id: adminId,
-          text: listText,
-          parse_mode: "HTML",
-        });
+      if (isEdit) {
         return;
       }
 
-      const isUnblock = /^\/unblock\b/i.test(text);
-      const targetAlias = extractTargetAlias(msg, text);
-
-      if (!targetAlias) {
-        await tgApi(token, "sendMessage", {
-          chat_id: adminId,
-          text: `⚠️ Please <b>swipe to reply</b> on a student's message with <code>/${isUnblock ? "unblock" : "block"}</code>, or specify the thread alias (e.g., <code>/${isUnblock ? "unblock" : "block"} #a4f9c2</code>).`,
-          parse_mode: "HTML",
-        });
-        return;
-      }
-
-      if (isUnblock) {
-        await blocklistKv.delete(`block:${targetAlias}`);
-        await tgApi(token, "sendMessage", {
-          chat_id: adminId,
-          text: `✅ Thread <code>#${targetAlias}</code> has been <b>unblocked</b> and can message you again.`,
-          parse_mode: "HTML",
-          reply_to_message_id: msg.message_id,
-        });
-      } else {
-        await blocklistKv.put(`block:${targetAlias}`, "true");
-        await tgApi(token, "sendMessage", {
-          chat_id: adminId,
-          text: `🚫 Thread <code>#${targetAlias}</code> is now <b>shadowbanned</b>.\nFuture messages from this sender will be silently ignored without alerting them. Send <code>/unblock #${targetAlias}</code> anytime to undo.`,
-          parse_mode: "HTML",
-          reply_to_message_id: msg.message_id,
-        });
-      }
+      await tgApi(token, "sendMessage", {
+        chat_id: adminId,
+        text: "⚠️ Unknown command. Messages starting with / are never forwarded to students.",
+        ...replyTo(msg.message_id),
+      });
       return;
     }
 
@@ -288,7 +433,7 @@ async function handleMessage(msg, token, adminId, repoUrl, blocklistKv, isEdit =
     }
 
     const originalContent = msg.reply_to_message.text || msg.reply_to_message.caption || "";
-    const match = originalContent.match(/\[#RT_([0-9a-fA-F]+)\]/);
+    const match = originalContent.match(/\[#RT_([0-9a-fA-F]+)\]\s*$/);
 
     if (!match) {
       if (!isEdit) {
@@ -301,29 +446,64 @@ async function handleMessage(msg, token, adminId, repoUrl, blocklistKv, isEdit =
     }
 
     try {
-      const { chatId: targetChatId, msgId: targetMsgId } = await decryptRoute(match[1], token);
+      const { chatId: targetChatId, msgId: targetMsgId } = await decryptRoute(match[1], secret);
       let result;
-      const prefix = isEdit ? "✏️ <b>اصلاحیه پاسخ مشاور:</b>" : "💬 <b>پاسخ مشاور:</b>";
+      const replyText = msg.text || (isEdit ? msg.caption : "");
 
-      if (msg.text) {
-        result = await tgApi(token, "sendMessage", {
-          chat_id: targetChatId,
-          text: `${prefix}\n\n${escapeHtml(msg.text.slice(0, 3800))}\n\n🌱 <i>می‌تونی همین‌جا به گفتگو ادامه بدی:</i>`,
-          parse_mode: "HTML",
-          reply_to_message_id: targetMsgId,
-          allow_sending_without_reply: true,
-        });
+      if (replyText) {
+        const chunks = splitText(replyText, 3800);
+        const continuation = "\n\n🌱 <i>می‌تونی همین‌جا به گفتگو ادامه بدی:</i>";
+        for (let i = 0; i < chunks.length; i++) {
+          const partLabel = chunks.length > 1 ? ` (${i + 1}/${chunks.length})` : "";
+          const heading = isEdit
+            ? `✏️ <b>اصلاحیه پاسخ مشاور${partLabel}:</b>`
+            : `💬 <b>پاسخ مشاور${partLabel}:</b>`;
+          const suffix = i === chunks.length - 1 ? continuation : "";
+          result = await tgApi(token, "sendMessage", {
+            chat_id: targetChatId,
+            text: `${heading}\n\n${escapeHtml(chunks[i])}${suffix}`,
+            parse_mode: "HTML",
+            ...(i === 0 ? replyTo(targetMsgId) : {}),
+          });
+          if (!result.ok) break;
+        }
       } else {
-        result = await tgApi(token, "copyMessage", {
-          chat_id: targetChatId,
-          from_chat_id: adminId,
-          message_id: msg.message_id,
-          caption: msg.caption
-            ? `💬 پاسخ مشاور:\n\n${msg.caption.slice(0, 950)}`
-            : "💬 پاسخ مشاور",
-          reply_to_message_id: targetMsgId,
-          allow_sending_without_reply: true,
-        });
+        const mediaPrefix = isEdit ? "✏️ اصلاحیه پاسخ مشاور:" : "💬 پاسخ مشاور:";
+        if (msg.caption && msg.caption.length > 950) {
+          const firstCap = splitText(msg.caption, 940)[0];
+          const remainder = msg.caption.slice(firstCap.length).replace(/^[ \n]/, "");
+          const tailChunks = remainder ? splitText(remainder, 3800) : [];
+          const totalParts = 1 + tailChunks.length;
+          result = await tgApi(token, "copyMessage", {
+            chat_id: targetChatId,
+            from_chat_id: adminId,
+            message_id: msg.message_id,
+            caption: `${mediaPrefix} (1/${totalParts})\n\n${firstCap}`,
+            ...replyTo(targetMsgId),
+          });
+          if (result.ok) {
+            const mediaMsgId = result.result?.message_id;
+            for (let i = 0; i < tailChunks.length; i++) {
+              result = await tgApi(token, "sendMessage", {
+                chat_id: targetChatId,
+                text: `💬 <b>ادامه توضیح مشاور (${i + 2}/${totalParts}):</b>\n\n${escapeHtml(tailChunks[i])}`,
+                parse_mode: "HTML",
+                ...(i === 0 ? replyTo(mediaMsgId) : {}),
+              });
+              if (!result.ok) break;
+            }
+          }
+        } else {
+          result = await tgApi(token, "copyMessage", {
+            chat_id: targetChatId,
+            from_chat_id: adminId,
+            message_id: msg.message_id,
+            caption: msg.caption
+              ? `${mediaPrefix}\n\n${msg.caption}`
+              : mediaPrefix,
+            ...replyTo(targetMsgId),
+          });
+        }
       }
 
       if (result.ok) {
@@ -336,14 +516,14 @@ async function handleMessage(msg, token, adminId, repoUrl, blocklistKv, isEdit =
           await tgApi(token, "sendMessage", {
             chat_id: adminId,
             text: "✅ Reply delivered to student!",
-            reply_to_message_id: msg.message_id,
+            ...replyTo(msg.message_id),
           });
         }
       } else {
         await tgApi(token, "sendMessage", {
           chat_id: adminId,
           text: "❌ Delivery failed (the student may have blocked the bot).",
-          reply_to_message_id: msg.message_id,
+          ...replyTo(msg.message_id),
         });
       }
     } catch {
@@ -363,33 +543,34 @@ async function handleMessage(msg, token, adminId, repoUrl, blocklistKv, isEdit =
       chat_id: senderId,
       text: "🛡️ <b>محافظت از حریم خصوصی:</b>\n\nبرای اینکه هویتت ۱۰۰٪ ناشناس بمونه، ارسال شماره تماس (Contact) و موقعیت مکانی (Location) در این ربات مسدود شده است. لطفاً پیامت رو به صورت متنی بفرست. 🌱",
       parse_mode: "HTML",
-      reply_to_message_id: msg.message_id,
+      ...replyTo(msg.message_id),
     });
     return;
   }
 
-  const alias = await getAnonAlias(senderId, token);
+  const alias = await getAnonAlias(senderId, secret);
 
-  // Check if this anonymous alias is shadowbanned in KV
-  if (blocklistKv) {
-    const isBlocked = await blocklistKv.get(`block:${alias}`);
-    if (isBlocked) {
-      // Silently fake normal delivery so the troll does not switch accounts
-      const fakeConfirmation = isEdit
-        ? "✅ ویرایش پیامت برای مشاور ارسال شد. 🌱"
-        : "✅ پیامت به صورت کاملاً ناشناس به دست مشاور رسید.\nبه محض بررسی، جوابش رو همین‌جا دریافت می‌کنی. 🌱";
-      await tgApi(token, "sendMessage", {
-        chat_id: senderId,
-        text: fakeConfirmation,
-        parse_mode: "HTML",
-        reply_to_message_id: msg.message_id,
-      });
-      return;
-    }
+  // Check if this anonymous alias is shadowbanned in KV (supports 12-char and legacy 6-char keys)
+  if (await isAliasBlocked(blocklistKv, alias)) {
+    // Silently fake normal delivery so the troll does not switch accounts
+    const fakeConfirmation = isEdit
+      ? "✅ ویرایش پیامت برای مشاور ارسال شد. 🌱"
+      : "✅ پیامت به صورت کاملاً ناشناس به دست مشاور رسید.\nبه محض بررسی، جوابش رو همین‌جا دریافت می‌کنی. 🌱";
+    await tgApi(token, "sendMessage", {
+      chat_id: senderId,
+      text: fakeConfirmation,
+      parse_mode: "HTML",
+      ...replyTo(msg.message_id),
+    });
+    return;
   }
 
-  const encryptedRoute = await encryptRoute(senderId, msg.message_id, token);
-  const mediaTag = msg.voice ? " [🎙️ Voice Note]" : "";
+  const encryptedRoute = await encryptRoute(senderId, msg.message_id, secret);
+  const mediaTag = msg.voice
+    ? " [🎙️ Voice Note]"
+    : msg.video_note
+    ? " [📹 Video Note]"
+    : "";
   const actionLabel = isEdit ? "✏️ Edited Anonymous Message" : "📩 New Anonymous Message";
   const header = `${actionLabel} (Thread: #${alias})${mediaTag}`;
   const footer = `[#RT_${encryptedRoute}]`;
@@ -397,40 +578,71 @@ async function handleMessage(msg, token, adminId, repoUrl, blocklistKv, isEdit =
   let adminResult;
 
   if (msg.text) {
-    const safeText = msg.text.length > 3800 ? msg.text.slice(0, 3800) + "…" : msg.text;
-    adminResult = await tgApi(token, "sendMessage", {
-      chat_id: adminId,
-      text: `${header}\n\n${safeText}\n\n${footer}`,
-    });
+    const chunks = splitText(msg.text, 3800);
+    for (let i = 0; i < chunks.length; i++) {
+      const partTag = chunks.length > 1 ? ` [${i + 1}/${chunks.length}]` : "";
+      adminResult = await tgApi(token, "sendMessage", {
+        chat_id: adminId,
+        text: `${header}${partTag}\n\n${chunks[i]}\n\n${footer}`,
+      });
+      if (!adminResult || !adminResult.ok) break;
+    }
   } else if (msg.photo || msg.video || msg.voice || msg.audio || msg.document) {
-    const safeCaption = msg.caption
-      ? `\n\n${msg.caption.length > 800 ? msg.caption.slice(0, 800) + "…" : msg.caption}`
-      : "";
-    const fullCaption = `${header}${safeCaption}\n\n${footer}`;
-    adminResult = await tgApi(token, "copyMessage", {
-      chat_id: adminId,
-      from_chat_id: senderId,
-      message_id: msg.message_id,
-      caption: fullCaption,
-    });
+    if (msg.caption && msg.caption.length > 750) {
+      const firstCap = splitText(msg.caption, 740)[0];
+      const remainder = msg.caption.slice(firstCap.length).replace(/^[ \n]/, "");
+      const tailChunks = remainder ? splitText(remainder, 3800) : [];
+      const totalParts = 1 + tailChunks.length;
+      adminResult = await tgApi(token, "copyMessage", {
+        chat_id: adminId,
+        from_chat_id: senderId,
+        message_id: msg.message_id,
+        caption: `${header} [1/${totalParts}]\n\n${firstCap}\n\n${footer}`,
+      });
+      if (adminResult && adminResult.ok) {
+        const mediaMsgId = adminResult.result?.message_id;
+        for (let i = 0; i < tailChunks.length; i++) {
+          adminResult = await tgApi(token, "sendMessage", {
+            chat_id: adminId,
+            text: `${header} [${i + 2}/${totalParts}]\n\n${tailChunks[i]}\n\n${footer}`,
+            ...(i === 0 ? replyTo(mediaMsgId) : {}),
+          });
+          if (!adminResult || !adminResult.ok) break;
+        }
+      }
+    } else {
+      const fullCaption = msg.caption
+        ? `${header}\n\n${msg.caption}\n\n${footer}`
+        : `${header}\n\n${footer}`;
+      adminResult = await tgApi(token, "copyMessage", {
+        chat_id: adminId,
+        from_chat_id: senderId,
+        message_id: msg.message_id,
+        caption: fullCaption,
+      });
+    }
   } else {
     const copied = await tgApi(token, "copyMessage", {
       chat_id: adminId,
       from_chat_id: senderId,
       message_id: msg.message_id,
     });
-    adminResult = await tgApi(token, "sendMessage", {
-      chat_id: adminId,
-      text: `${header}\n⬆️ (Reply to this message to answer the student above)\n\n${footer}`,
-      reply_to_message_id: copied.result?.message_id,
-    });
+    if (copied.ok) {
+      adminResult = await tgApi(token, "sendMessage", {
+        chat_id: adminId,
+        text: `${header}\n⬆️ (Reply to this message to answer the student above)\n\n${footer}`,
+        ...replyTo(copied.result?.message_id),
+      });
+    } else {
+      adminResult = copied;
+    }
   }
 
   if (!adminResult || !adminResult.ok) {
     await tgApi(token, "sendMessage", {
       chat_id: senderId,
       text: "❌ متأسفانه خطایی در ارسال پیام پیش اومد. لطفاً پیامت رو کوتاه‌تر کن یا دوباره امتحان کن.",
-      reply_to_message_id: msg.message_id,
+      ...replyTo(msg.message_id),
     });
     return;
   }
@@ -439,12 +651,14 @@ async function handleMessage(msg, token, adminId, repoUrl, blocklistKv, isEdit =
     ? "✅ ویرایش پیامت برای مشاور ارسال شد. 🌱"
     : msg.voice
     ? "✅ ویس تو بدون نام و مشخصات برای مشاور ارسال شد.\n💡 <i>نکته: یادت باشه توی پیام صوتی، صدای خودت قابل شنیدنه! اگر می‌خوای صدات هم شناخته نشه، می‌تونی پیام متنی بفرستی.</i> 🌱"
+    : msg.video_note
+    ? "✅ ویدیو پیامت بدون نام و مشخصات برای مشاور ارسال شد.\n💡 <i>نکته: یادت باشه توی ویدیو مسیج، چهره و صدای خودت قابل تشخیصه! اگر می‌خوای کاملاً ناشناس بمونی، پیام متنی بفرست.</i> 🌱"
     : "✅ پیامت به صورت کاملاً ناشناس به دست مشاور رسید.\nبه محض بررسی، جوابش رو همین‌جا دریافت می‌کنی. 🌱";
 
   await tgApi(token, "sendMessage", {
     chat_id: senderId,
     text: confirmationText,
     parse_mode: "HTML",
-    reply_to_message_id: msg.message_id,
+    ...replyTo(msg.message_id),
   });
 }
