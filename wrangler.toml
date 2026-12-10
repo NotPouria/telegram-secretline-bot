@@ -5,3 +5,8 @@ keep_vars = true
 
 [vars]
 REPO_URL = "https://github.com/NotPouria/telegram-secretline-bot"
+
+# Optional: enables /block, /unblock, /blocklist
+# [[kv_namespaces]]
+# binding = "BLOCKLIST"
+# id = "<your-kv-namespace-id>"
